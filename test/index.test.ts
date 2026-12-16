@@ -530,7 +530,8 @@ describe("cachedFunction", () => {
   it("handles cache eviction errors gracefully", async () => {
     const errors: unknown[] = [];
     useTestStorage({
-      get: () => null,
+      // An expired entry: only a stored entry is evicted.
+      get: () => ({ value: "old", mtime: 0 }) as any,
       set: () => Promise.reject(new Error("evict error")),
     });
 
@@ -551,7 +552,8 @@ describe("cachedFunction", () => {
   it("handles sync cache eviction errors gracefully", async () => {
     const errors: unknown[] = [];
     useTestStorage({
-      get: () => null,
+      // An expired entry: only a stored entry is evicted.
+      get: () => ({ value: "old", mtime: 0 }) as any,
       set: () => {
         throw new Error("sync evict error");
       },
@@ -9865,6 +9867,15 @@ describe("waitUntil option", () => {
 
   it("registers the eviction that follows a failed resolution", async () => {
     const registered: Promise<unknown>[] = [];
+    // Ignore the storage TTL so the expired entry is still read, and so evicted.
+    const store = new Map<string, unknown>();
+    useTestStorage({
+      get: (key) => (store.get(key) ?? null) as any,
+      set: (key, value) => {
+        if (value === null) store.delete(key);
+        else store.set(key, value);
+      },
+    });
     let calls = 0;
     const fn = defineCachedFunction(
       async () => {
@@ -9892,6 +9903,55 @@ describe("waitUntil option", () => {
     expect(registered.length).toBeGreaterThan(0);
     await Promise.allSettled(registered);
     expect(await testStorage.get("/cache:functions:optEvict:k.json")).toBeFalsy();
+  });
+
+  it("does not write to storage when a miss fails", async () => {
+    const writes: unknown[] = [];
+    useTestStorage({
+      get: () => null,
+      set: (key, value) => {
+        writes.push([key, value]);
+      },
+    });
+    const fn = defineCachedFunction(
+      async () => {
+        throw new Error("upstream down");
+      },
+      { maxAge: 10, getKey: () => "k", onError: () => {} },
+    );
+
+    await expect(fn()).rejects.toThrow("upstream down");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(writes).toEqual([]);
+  });
+
+  it("keeps an entry stored by another caller while a miss was failing", async () => {
+    const store = new Map<string, unknown>();
+    useTestStorage({
+      get: (key) => (store.get(key) ?? null) as any,
+      set: (key, value) => {
+        if (value === null) store.delete(key);
+        else store.set(key, value);
+      },
+    });
+    let fail!: () => void;
+    const fn = defineCachedFunction(
+      () =>
+        new Promise<string>((_, reject) => {
+          fail = () => reject(new Error("upstream down"));
+        }),
+      { maxAge: 10, name: "raced", getKey: () => "k", onError: () => {} },
+    );
+
+    const pending = fn();
+    await new Promise((r) => setTimeout(r, 0));
+    // Another instance sharing this storage stores a fresh entry after this read.
+    const key = "/cache:functions:raced:k.json";
+    store.set(key, { value: "fresh", mtime: Date.now() });
+    fail();
+    await expect(pending).rejects.toThrow("upstream down");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(store.get(key)).toMatchObject({ value: "fresh" });
   });
 
   // One promise, one owner. Registering with both hooks would double-count background work

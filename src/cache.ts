@@ -332,7 +332,9 @@ export function defineCachedFunction<T, ArgsT extends unknown[] = any[]>(
           // A failed SWR refresh keeps the last good entry; its stale window still bounds it.
           const keepStale =
             status === "stale" && (opts as InternalCacheOptions)[kKeepStale]?.(error) !== false;
-          if (!current.fenced && !keepStale) {
+          // A miss read nothing, so there is nothing to evict; a write here could only
+          // remove an entry another caller stored since the read.
+          if (!current.fenced && !keepStale && hitIndex >= 0) {
             const evictPromise = evictFromStorage(getStorage(), key, bases, group, name).catch(
               (error) => {
                 onError("[cache] Cache eviction error.", error);
